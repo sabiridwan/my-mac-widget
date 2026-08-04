@@ -1,0 +1,6 @@
+# Compiled output — rebuild with ./build.sh or ./install.sh
+SystemStatsWidget
+*.app/
+
+# macOS cruft
+.DS_Store
