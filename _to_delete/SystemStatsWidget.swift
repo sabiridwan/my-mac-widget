@@ -57,14 +57,36 @@ enum Config {
     static let keepAwakeCheckInterval: TimeInterval = 30
     static let sudoersPath = "/etc/sudoers.d/systemstatswidget"
 
-    // Idle-app watcher. Nothing is ever quit automatically — this only reports.
-    static let reclaimScanInterval: TimeInterval = 10 * 60     // scan every 10 minutes
+    // Idle-app watcher. No APP is ever quit automatically — that's always a click.
+    static let reclaimScanInterval: TimeInterval = 5 * 60      // scan every 5 minutes
     static let reclaimMemoryFloor: UInt64 = 500 * 1024 * 1024  // 500 MB resident
-    static let reclaimIdleAfter: TimeInterval = 20 * 60        // idle for 20 minutes
+    static let reclaimIdleAfter: TimeInterval = 5 * 60         // idle for 5 minutes
     // Compared against an app's WHOLE helper family summed together, so an idle
     // Chrome with 15 renderers still lands under this.
     static let reclaimBusyCPU = 4.0
     static let reclaimRenotifyAfter: TimeInterval = 6 * 60 * 60
+
+    // Memory watchdog. "Used" sits at 80%+ on a perfectly healthy Mac, so the
+    // percentage alone is only worth a warning; anything is only KILLED when
+    // macOS itself reports memory pressure.
+    static let memoryHighWater = 0.80
+    static let memoryHighSamples = 20            // ~20s at the 1s tick
+    static let memoryRearmAfter: TimeInterval = 10 * 60
+
+    /// Shout when a single app family passes this — long before macOS puts up
+    /// "your system has run out of application memory".
+    static let runawayAppBytes: UInt64 = 15 * 1024 * 1024 * 1024
+    static let runawayRearmAfter: TimeInterval = 5 * 60
+
+    /// Playwright keeps its downloaded browsers here. Anchored with slashes so a
+    /// source checkout called "ms-playwright" can't match.
+    static let testBrowserMarkers = ["/ms-playwright/", "/pw-browsers/"]
+
+    /// Even inside that cache, only these binaries are ever signalled.
+    static let testBrowserBinaries: Set<String> = [
+        "Chromium", "Google Chrome for Testing", "headless_shell",
+        "firefox", "Nightly", "Playwright", "MicrosoftEdge", "msedge"
+    ]
     static let toastDuration: TimeInterval = 7
 }
 
@@ -113,10 +135,22 @@ enum Theme {
 
 // MARK: - Overall CPU / memory
 
+/// What macOS itself thinks of the memory situation — the number that actually
+/// matters, unlike "used", which is high on every healthy Mac.
+enum MemoryPressure: Int32 {
+    case normal = 1
+    case warning = 2
+    case critical = 4
+    case unknown = 0
+
+    var isStrained: Bool { self == .warning || self == .critical }
+}
+
 struct StatsSample {
     var cpu: Double        // 0.0 ... 1.0
     var memUsed: UInt64    // bytes
     var memTotal: UInt64   // bytes
+    var pressure: MemoryPressure = .unknown
 }
 
 final class StatsReader {
@@ -127,7 +161,20 @@ final class StatsReader {
     private let host = mach_host_self()   // cached: re-acquiring it every tick leaks a port right
 
     func read() -> StatsSample {
-        StatsSample(cpu: cpuUsage(), memUsed: memoryUsed(), memTotal: totalMemory)
+        StatsSample(cpu: cpuUsage(),
+                    memUsed: memoryUsed(),
+                    memTotal: totalMemory,
+                    pressure: memoryPressure())
+    }
+
+    /// kern.memorystatus_vm_pressure_level: 1 normal, 2 warning, 4 critical.
+    private func memoryPressure() -> MemoryPressure {
+        var level: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        guard sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &size, nil, 0) == 0 else {
+            return .unknown
+        }
+        return MemoryPressure(rawValue: level) ?? .unknown
     }
 
     /// Overall CPU load, from the delta in kernel tick counters since the last call.
@@ -201,6 +248,21 @@ enum ProcessSort {
     case memory
 }
 
+/// A leaked Playwright browser: its binary lives in Playwright's own download
+/// cache and its parent is gone, so nothing is driving it and nobody's data is
+/// inside it. This is the known "orphaned headless Chrome after the MCP stdio
+/// transport closes" leak.
+struct StrayBrowser {
+    var pid: Int32
+    var memory: UInt64
+    var path: String
+}
+
+struct ProcessSnapshot {
+    var entries: [ProcessEntry]
+    var strayBrowsers: [StrayBrowser]
+}
+
 /// Reads the process table by shelling out to `ps`, which needs no special
 /// entitlements or permissions (asking the kernel directly about other
 /// processes would require root).
@@ -211,52 +273,65 @@ final class ProcessSampler {
     /// Calls `completion` on the main queue. Returns false — without calling
     /// `completion` — if a sample is already in flight.
     @discardableResult
-    func refresh(completion: @escaping ([ProcessEntry]) -> Void) -> Bool {
+    func refresh(completion: @escaping (ProcessSnapshot) -> Void) -> Bool {
         dispatchPrecondition(condition: .onQueue(.main))
         guard !inFlight else { return false }
         inFlight = true
         DispatchQueue.global(qos: .utility).async {
-            let entries = ProcessSampler.sample()
+            let snapshot = ProcessSampler.sample()
             DispatchQueue.main.async { [weak self] in
                 self?.inFlight = false
-                completion(entries)
+                completion(snapshot)
             }
         }
         return true
     }
 
-    private static func sample() -> [ProcessEntry] {
+    private static func sample() -> ProcessSnapshot {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/bin/ps")
-        task.arguments = ["-Ao", "pid=,uid=,pcpu=,rss=,comm="]
+        task.arguments = ["-Ao", "pid=,ppid=,uid=,pcpu=,rss=,comm="]
 
         let pipe = Pipe()
         task.standardOutput = pipe
         task.standardError = FileHandle.nullDevice
 
-        do { try task.run() } catch { return [] }
+        do { try task.run() } catch { return ProcessSnapshot(entries: [], strayBrowsers: []) }
         // Read before waiting, or a full pipe buffer would deadlock the child.
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         task.waitUntilExit()
 
-        guard let text = String(data: data, encoding: .utf8) else { return [] }
+        guard let text = String(data: data, encoding: .utf8) else {
+            return ProcessSnapshot(entries: [], strayBrowsers: [])
+        }
 
         let me = getuid()
         var totals: [String: (cpu: Double, memory: UInt64, pids: [Int32], owned: Bool)] = [:]
+        var strays: [StrayBrowser] = []
 
         for line in text.split(separator: "\n") {
-            // maxSplits: 4 keeps the executable path intact, spaces and all.
-            let fields = line.split(separator: " ", maxSplits: 4, omittingEmptySubsequences: true)
+            // maxSplits: 5 keeps the executable path intact, spaces and all.
+            let fields = line.split(separator: " ", maxSplits: 5, omittingEmptySubsequences: true)
             // ps prints uid with %u, so `nobody` arrives as 4294967294 — parse
             // wide and truncate, or those rows would vanish from the totals.
-            guard fields.count >= 5,
+            guard fields.count >= 6,
                   let pid = Int32(fields[0]),
-                  let rawUID = Int64(fields[1]),
-                  let cpu = Double(fields[2]),
-                  let residentKB = UInt64(fields[3]) else { continue }
+                  let ppid = Int32(fields[1]),
+                  let rawUID = Int64(fields[2]),
+                  let cpu = Double(fields[3]),
+                  let residentKB = UInt64(fields[4]) else { continue }
             let uid = uid_t(truncatingIfNeeded: rawUID)
+            let path = String(fields[5])
 
-            let name = displayName(for: String(fields[4]))
+            // Orphaned Playwright browser: parent gone, binary in Playwright's
+            // own cache. Safe to kill — no user data lives there.
+            if uid == me, ppid == 1,
+               Config.testBrowserBinaries.contains((path as NSString).lastPathComponent),
+               Config.testBrowserMarkers.contains(where: { path.contains($0) }) {
+                strays.append(StrayBrowser(pid: pid, memory: residentKB * 1024, path: path))
+            }
+
+            let name = displayName(for: path)
             var running = totals[name] ?? (cpu: 0, memory: 0, pids: [], owned: true)
             running.cpu += cpu
             running.memory += residentKB * 1024
@@ -265,21 +340,34 @@ final class ProcessSampler {
             totals[name] = running
         }
 
-        return totals.map {
+        let entries = totals.map {
             ProcessEntry(name: $0.key,
                          cpu: $0.value.cpu,
                          memory: $0.value.memory,
                          pids: $0.value.pids,
                          ownedByUser: $0.value.owned)
         }
+        return ProcessSnapshot(entries: entries, strayBrowsers: strays)
     }
 
     private static let helperMarkers = [" Helper", " (Renderer)", " (GPU)", " (Plugin)"]
 
-    /// Turn an executable path into something readable, folding an app's helper
-    /// processes into the parent so Chrome doesn't fill every row.
+    /// Turn an executable path into something readable.
+    ///
+    /// The OUTERMOST .app bundle in the path is the real application, so
+    ///   /Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Renderer).app/…
+    /// becomes "Visual Studio Code". That folds every helper into its parent for
+    /// free, and avoids the trap where an app's main binary has a different name
+    /// from the app — VS Code's is literally called "Electron", so matching on the
+    /// binary alone splits one app across two rows.
     private static func displayName(for path: String) -> String {
+        if let bundle = path.range(of: ".app/") {
+            let name = (String(path[path.startIndex..<bundle.lowerBound]) as NSString).lastPathComponent
+            if !name.isEmpty { return name }
+        }
+
         var name = (path as NSString).lastPathComponent
+        if name.hasSuffix(".app") { name = String(name.dropLast(4)) }
         // `ps` wraps the name in parentheses when it can't read a process's argv.
         if name.hasPrefix("("), name.hasSuffix(")"), name.count > 2 {
             name = String(name.dropFirst().dropLast())
@@ -302,7 +390,9 @@ final class ProcessSampler {
 // every process every few seconds, it can measure how long something has really
 // been idle — which a one-shot script could never do.
 //
-// This only ever reports. Quitting is always a deliberate click.
+// Quitting an app is always a deliberate click. The one exception anywhere in
+// this file is orphaned Playwright browsers under real memory pressure — see
+// StrayCleaner, which is deliberately narrow about what qualifies.
 
 struct ReclaimCandidate {
     var name: String
@@ -329,9 +419,12 @@ final class IdleWatcher {
     private static let denyList: Set<String> = [
         "Finder", "Dock", "WindowServer", "loginwindow", "launchd", "kernel_task",
         "SystemUIServer", "ControlCenter", "NotificationCenter", "Spotlight",
-        "Terminal", "iTerm2", "Warp", "Ghostty", "Alacritty", "kitty", "WezTerm",
+        "Terminal", "iTerm", "iTerm2", "Warp", "Ghostty", "Alacritty", "kitty", "WezTerm",
         "Hyper", "Tabby", "SystemStatsWidget",
-        "Docker Desktop", "Parallels Desktop", "UTM", "VirtualBoxVM", "Simulator",
+        // Bundle-derived names: Docker.app ships "Docker Desktop", VirtualBox.app
+        // ships "VirtualBoxVM", and Simulator lives inside Xcode.app.
+        "Docker", "Docker Desktop", "Parallels Desktop", "UTM",
+        "VirtualBox", "VirtualBoxVM", "Simulator", "Xcode",
         "coreaudiod", "mds", "mds_stores", "mdworker", "mdworker_shared",
         "backupd", "fseventsd"
     ]
@@ -379,6 +472,21 @@ final class IdleWatcher {
     }
 }
 
+enum StrayCleaner {
+
+    /// SIGTERM, then SIGKILL anything still alive a moment later. Fine for a
+    /// leaked headless browser: there's no document to save and no parent left
+    /// to notice.
+    static func clear(_ strays: [StrayBrowser]) {
+        for stray in strays { kill(stray.pid, SIGTERM) }
+
+        let pids = strays.map { $0.pid }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+            for pid in pids where kill(pid, 0) == 0 { kill(pid, SIGKILL) }
+        }
+    }
+}
+
 enum Reclaimer {
 
     /// Graceful only. `terminate()` is the same as pressing Cmd-Q, so an app can
@@ -389,6 +497,15 @@ enum Reclaimer {
 
         // pid match first: matching on name alone could hit a different app whose
         // display name happens to equal this binary's basename.
+        // Prefer the app that matches BOTH pid and name: with helpers folded into
+        // the outermost bundle, an "Xcode" entry's pids include Simulator, and a
+        // pid-only match could quit the wrong one.
+        if let exact = apps.first(where: {
+            candidate.pids.contains($0.processIdentifier) && $0.localizedName == candidate.name
+        }) {
+            exact.terminate()
+            return
+        }
         if let byPID = apps.first(where: { candidate.pids.contains($0.processIdentifier) }) {
             byPID.terminate()
             return
@@ -399,7 +516,7 @@ enum Reclaimer {
         // Deliberately NO SIGTERM fallback. candidate.pids can be helper
         // processes of a still-running parent — SIGTERMing Safari's WebContent
         // pids would kill every open tab while Safari stays up — and a pid
-        // sampled up to 10 minutes ago may have been recycled since.
+        // sampled up to a scan interval ago may have been recycled since.
     }
 }
 
@@ -1431,6 +1548,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var notifiedAt: [String: TimeInterval] = [:]
     private var reclaimTimer: Timer?
     private var watchingSince = ProcessInfo.processInfo.systemUptime
+    private var lastStrays: [StrayBrowser] = []
+    private var strayItem: NSMenuItem?
+    private var highMemorySamples = 0
+    private var lastWatchdogFire: TimeInterval = -.infinity
+    private var runawayWarnedAt: [String: TimeInterval] = [:]
+    private var recentlyKilled: Set<Int32> = []
+    private var strayFirstSeen: [Int32: TimeInterval] = [:]
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         keepAwake.onChange = { [weak self] in self?.keepAwakeChanged() }
@@ -1445,6 +1569,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ) { [weak self] _ in
             self?.idleWatcher.resetBaseline()
             self?.watchingSince = ProcessInfo.processInfo.systemUptime
+            self?.highMemorySamples = 0          // pre-sleep samples aren't "sustained"
+            self?.strayFirstSeen = [:]
         }
 
         buildPanel()
@@ -1486,8 +1612,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func tick() {
-        widget?.apply(reader.read())
+        let sample = reader.read()
+        widget?.apply(sample)
         refreshKeepAwakeMenu()
+        checkMemoryHighWater(sample)
 
         // Keep sampling while minimised, just far less often — the list isn't
         // drawn, but the idle watcher needs a continuous picture.
@@ -1499,16 +1627,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// Fold a fresh sample into the watcher, the cache and the view.
-    private func ingest(_ entries: [ProcessEntry]) {
-        lastEntries = entries
+    private func ingest(_ snapshot: ProcessSnapshot) {
+        lastEntries = snapshot.entries
+
+        // A browser is only "stray" once we've seen it orphaned in two separate
+        // samples — that rules out the instant between a parent exiting and its
+        // child tearing itself down. Killed pids are filtered out because the
+        // snapshot may predate the kill.
+        let now = ProcessInfo.processInfo.systemUptime
+        var seen: [Int32: TimeInterval] = [:]
+        var confirmed: [StrayBrowser] = []
+        for stray in snapshot.strayBrowsers where !recentlyKilled.contains(stray.pid) {
+            let first = strayFirstSeen[stray.pid] ?? now
+            seen[stray.pid] = first
+            if first < now { confirmed.append(stray) }
+        }
+        strayFirstSeen = seen
+        lastStrays = confirmed
+
         // The watcher needs the FULL list — an idle app is at 0% CPU and would
         // never survive the ranking below.
-        idleWatcher.observe(entries)
-        widget?.apply(processes: rank(entries))
+        idleWatcher.observe(snapshot.entries)
+        widget?.apply(processes: rank(snapshot.entries))
+        updateStrayMenu()
     }
 
     private func refreshProcesses() {
-        sampler.refresh { [weak self] entries in self?.ingest(entries) }
+        sampler.refresh { [weak self] snapshot in self?.ingest(snapshot) }
     }
 
     private func rank(_ entries: [ProcessEntry]) -> [ProcessEntry] {
@@ -1705,6 +1850,149 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Triggered by the 10-minute timer, or by hand from the menu. A manual scan
     /// always reports back — including "nothing idle" — and ignores the
     /// once-every-6-hours announcement cooldown.
+    // MARK: Memory watchdog
+
+    private func checkMemoryHighWater(_ sample: StatsSample) {
+        checkRunawayApp()
+
+        let fraction = Double(sample.memUsed) / Double(max(sample.memTotal, 1))
+        guard fraction >= Config.memoryHighWater else {
+            highMemorySamples = 0
+            return
+        }
+
+        // Sustained, not a spike.
+        highMemorySamples += 1
+        guard highMemorySamples >= Config.memoryHighSamples else { return }
+        highMemorySamples = 0
+
+        // And don't nag: once per rearm window at most.
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastWatchdogFire >= Config.memoryRearmAfter else { return }
+        lastWatchdogFire = now
+
+        let percent = Int((fraction * 100).rounded())
+        // Killing only happens when macOS itself says it's strained. 80% "used"
+        // on its own is normal and healthy — acting on it would be vandalism.
+        let mayAct = sample.pressure.isStrained
+        let started = sampler.refresh { [weak self] snapshot in
+            guard let self = self else { return }
+            self.ingest(snapshot)
+            self.actOnHighMemory(percent: percent, pressure: sample.pressure,
+                                 mayAct: mayAct, strays: self.lastStrays)
+        }
+        if !started {
+            actOnHighMemory(percent: percent, pressure: sample.pressure,
+                            mayAct: mayAct, strays: lastStrays)
+        }
+    }
+
+    private func actOnHighMemory(percent: Int, pressure: MemoryPressure,
+                                 mayAct: Bool, strays: [StrayBrowser]) {
+        refreshIdleCandidates()
+
+        var lines = pressure.isStrained
+            ? ["RAM at \(percent)% — macOS reports memory pressure"]
+            : ["RAM at \(percent)% — pressure still normal"]
+
+        if strays.isEmpty {
+            lines.append("   no orphaned test browsers found")
+        } else {
+            let freed = strays.reduce(UInt64(0)) { $0 + $1.memory }
+            let noun = strays.count == 1 ? "browser" : "browsers"
+            if mayAct {
+                killStrays(strays)
+                lines.append("   killed \(strays.count) orphaned headless \(noun) — up to \(AppDelegate.shortBytes(freed))")
+            } else {
+                lines.append("   \(strays.count) orphaned headless \(noun) holding up to \(AppDelegate.shortBytes(freed))")
+                lines.append("   right-click → Clear Stray Test Browsers")
+            }
+        }
+
+        if reclaimCandidates.isEmpty {
+            lines.append("   nothing idle to reclaim")
+        } else {
+            for candidate in reclaimCandidates.prefix(3) {
+                lines.append("   idle: \(candidate.name) — up to \(AppDelegate.shortBytes(candidate.memory))")
+            }
+            lines.append("   right-click → Reclaim to quit those")
+            // Don't let the 10-minute scan immediately repeat what we just said.
+            let now = ProcessInfo.processInfo.systemUptime
+            for candidate in reclaimCandidates { notifiedAt[candidate.name] = now }
+        }
+
+        FileHandle.standardError.write(Data((lines.joined(separator: " | ") + "\n").utf8))
+        if !collapsed, let frame = panel?.frame { toast.show(lines, anchoredTo: frame) }
+    }
+
+    /// A single app ballooning past the ceiling is the thing that ends in a forced
+    /// restart, so say so early and by name — no action, just a loud warning.
+    private func checkRunawayApp() {
+        guard let worst = lastEntries.max(by: { $0.memory < $1.memory }),
+              worst.memory >= Config.runawayAppBytes else { return }
+
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - (runawayWarnedAt[worst.name] ?? -.infinity) >= Config.runawayRearmAfter else { return }
+        runawayWarnedAt[worst.name] = now
+
+        let lines = ["\(worst.name) is at \(AppDelegate.shortBytes(worst.memory))",
+                     "   that's one app — a restart-level spike if it keeps going",
+                     "   save your work and consider quitting it"]
+        FileHandle.standardError.write(Data((lines.joined(separator: " | ") + "\n").utf8))
+        if let frame = panel?.frame { toast.show(lines, anchoredTo: frame) }
+    }
+
+    private func killStrays(_ strays: [StrayBrowser]) {
+        StrayCleaner.clear(strays)
+        let killed = Set(strays.map { $0.pid })
+        recentlyKilled.formUnion(killed)
+        // A ps snapshot taken before the kill would otherwise resurrect them.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
+            self?.recentlyKilled.subtract(killed)
+        }
+        lastStrays = lastStrays.filter { !killed.contains($0.pid) }
+        updateStrayMenu()
+    }
+
+    private func updateStrayMenu() {
+        guard let item = strayItem else { return }
+        guard !lastStrays.isEmpty else {
+            item.isHidden = true
+            return
+        }
+        let total = lastStrays.reduce(UInt64(0)) { $0 + $1.memory }
+        let noun = lastStrays.count == 1 ? "Browser" : "Browsers"
+        item.title = "Clear \(lastStrays.count) Stray Test \(noun) — up to \(AppDelegate.shortBytes(total))"
+        item.isHidden = false
+    }
+
+    @objc private func clearStrayBrowsers(_ sender: Any?) {
+        let strays = lastStrays
+        guard !strays.isEmpty else { return }
+
+        let freed = strays.reduce(UInt64(0)) { $0 + $1.memory }
+        let noun = strays.count == 1 ? "browser" : "browsers"
+
+        // These get SIGKILLed if they don't go quietly, so show what they are.
+        let confirm = NSAlert()
+        confirm.messageText = "Kill \(strays.count) orphaned test \(noun)?"
+        confirm.informativeText = strays.map { "• \($0.path)" }.joined(separator: "\n")
+            + "\n\nThese are Playwright's own downloaded browsers with no parent"
+            + " process left. They hold no documents and nothing is driving them."
+        confirm.addButton(withTitle: "Kill")
+        confirm.addButton(withTitle: "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        guard confirm.runModal() == .alertFirstButtonReturn else { return }
+
+        killStrays(strays)
+
+        if let frame = panel?.frame {
+            toast.show(["Cleared \(strays.count) stray test \(noun)",
+                        "   up to \(AppDelegate.shortBytes(freed)) returned"],
+                       anchoredTo: frame)
+        }
+    }
+
     /// Recompute the candidate list, its menu and the summary line. Never toasts.
     private func refreshIdleCandidates() {
         // Only offer things that are real apps we can ask to quit politely.
@@ -1778,8 +2066,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func scanIdleAppsNow(_ sender: Any?) {
         // Take a fresh sample first so the numbers are current, then evaluate.
         // If a sample is already running, evaluate with what we have.
-        let started = sampler.refresh { [weak self] entries in
-            self?.ingest(entries)
+        let started = sampler.refresh { [weak self] snapshot in
+            self?.ingest(snapshot)
             self?.scanForIdleApps(force: true)
         }
         if !started { scanForIdleApps(force: true) }
@@ -2019,6 +2307,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                  action: #selector(scanIdleAppsNow(_:)), keyEquivalent: "")
         scanNow.target = self
         menu.addItem(scanNow)
+
+        let strays = NSMenuItem(title: "Clear Stray Test Browsers",
+                                action: #selector(clearStrayBrowsers(_:)), keyEquivalent: "")
+        strays.target = self
+        strays.isHidden = true          // only when leaked browsers are found
+        menu.addItem(strays)
+        strayItem = strays
 
         let reclaim = NSMenuItem(title: "Reclaim", action: nil, keyEquivalent: "")
         reclaim.isHidden = true          // only appears once something is idle

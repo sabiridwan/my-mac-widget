@@ -1,0 +1,65 @@
+==============================================================
+ MEMORY REPORT — 2026-08-05 00:49:51
+==============================================================
+
+SYSTEM
+  Memory used      31.3G of 36.0G  (~87%)
+  Compressed       17.9G
+  Wired            5.3G
+  Pressure         WARNING — the system is under real pressure
+  Swap             total = 18432.00M  used = 17713.69M  free = 718.31M  (encrypted)
+
+  Note: 'used' being high is normal on macOS. Pressure and swap are the
+  numbers that tell you whether it's actually hurting.
+
+TOP 15 BY MEMORY (helpers folded into their parent app)
+  node                                 8.2G  (42 processes)
+  Code                                 3.8G  (55 processes)
+  claude                               2.0G  (7 processes)
+  Microsoft Edge                       873M  (14 processes)
+  Google Chrome                        374M  (6 processes)
+  Claude                               349M  (7 processes)
+  chrome-devtools-mcp                  342M  (7 processes)
+  mcp@0.0.41 --headless --isolated --image-responses omit --viewport-size 1280,720     325M  (7 processes)
+  npm exec chrome-devtools-mcp@latest     325M  (7 processes)
+  mds_stores                           233M  (1 processes)
+  mdworker_shared                      165M  (15 processes)
+  WhatsApp                             148M  (1 processes)
+  com.apple.appkit.xpc.openAndSavePanelService     124M  (2 processes)
+  nsattributedstringagent               91M  (2 processes)
+  iTerm2                                85M  (1 processes)
+
+INSIDE VS CODE
+  main / window                        2.1G  (34)
+  utility                              797M  (9)
+  renderer (editor window)             555M  (4)
+  TypeScript server                    251M  (4)
+  ESLint server                        164M  (3)
+  GPU                                   78M  (1)
+
+  Biggest individual VS Code processes:
+        187M  pid 28560   /Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Renderer).app/Conten
+        168M  pid 28158   /Applications/Visual Studio Code.app/Contents/MacOS/Code
+        167M  pid 80464   /Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Plugin).app/Contents
+        131M  pid 75352   /Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Plugin).app/Contents
+        129M  pid 34311   /Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Renderer).app/Conten
+        128M  pid 80462   /Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Renderer).app/Conten
+
+PLAYWRIGHT / HEADLESS BROWSERS
+  No Playwright / headless browser processes running right now.
+
+LANGUAGE SERVERS, MCP SERVERS AND OTHER RUNTIMES (over 200M)
+      728M  pid 92870   ppid 92773   /Users/sabiridwan/.hermes/node/bin/node /Users/sabiridwan/Projects/MalikStreams/
+      692M  pid 92869   ppid 92773   /Users/sabiridwan/.hermes/node/bin/node /Users/sabiridwan/Projects/MalikStreams/
+      689M  pid 92875   ppid 92773   /Users/sabiridwan/.hermes/node/bin/node /Users/sabiridwan/Projects/MalikStreams/
+      666M  pid 92867   ppid 92773   /Users/sabiridwan/.hermes/node/bin/node /Users/sabiridwan/Projects/MalikStreams/
+      642M  pid 92876   ppid 92773   /Users/sabiridwan/.hermes/node/bin/node /Users/sabiridwan/Projects/MalikStreams/
+      583M  pid 92868   ppid 92773   /Users/sabiridwan/.hermes/node/bin/node /Users/sabiridwan/Projects/MalikStreams/
+      571M  pid 92874   ppid 92773   /Users/sabiridwan/.hermes/node/bin/node /Users/sabiridwan/Projects/MalikStreams/
+      559M  pid 92866   ppid 92773   /Users/sabiridwan/.hermes/node/bin/node /Users/sabiridwan/Projects/MalikStreams/
+      528M  pid 92864   ppid 92773   /Users/sabiridwan/.hermes/node/bin/node /Users/sabiridwan/Projects/MalikStreams/
+      451M  pid 92871   ppid 92773   /Users/sabiridwan/.hermes/node/bin/node /Users/sabiridwan/Projects/MalikStreams/
+
+--------------------------------------------------------------
+To catch a 60GB spike as it happens:  ./memory-report.sh --watch
+--------------------------------------------------------------

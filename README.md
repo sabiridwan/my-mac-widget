@@ -1,4 +1,4 @@
-# System Stats Widget
+# SaBiSysWidget
 
 A small floating panel for macOS showing live **CPU** and **RAM** usage, a rolling
 CPU history graph, and the **apps using the most resources**. Near-transparent —
@@ -38,7 +38,7 @@ Maximised                    Minimised
 ./install.sh
 ```
 
-That compiles the widget, packages it as `~/Applications/SystemStatsWidget.app`
+That compiles the widget, packages it as `~/Applications/SaBiSysWidget.app`
 (no Dock icon), installs a **LaunchAgent**, and starts it. It survives closing
 Terminal, and launchd brings it back automatically on every boot/login — the
 script prints `Starts automatically: YES` when that's wired up.
@@ -50,7 +50,7 @@ gives you, and unlike a Login Item it also restarts the widget if it ever crashe
 Check it any time:
 
 ```bash
-launchctl print "gui/$(id -u)/local.systemstatswidget" | head -5
+launchctl print "gui/$(id -u)/local.sabisyswidget" | head -5
 ```
 
 Remove everything with `./uninstall.sh`.
@@ -61,7 +61,7 @@ You need the Xcode Command Line Tools (`xcode-select --install`). No Xcode
 project, no dependencies.
 
 ```bash
-./build.sh && ./SystemStatsWidget
+./build.sh && ./SaBiSysWidget
 ```
 
 This one dies when you close the Terminal window. `./build.sh --app` builds a
@@ -82,7 +82,7 @@ double-clickable `.app` in the current folder without installing the LaunchAgent
   expanding is clamped to stay on screen. Your maximised height is remembered while
   it's collapsed; the bar itself is still width-resizable.
 - Position, size, *and* whether it was minimised are all remembered between
-  launches (in `~/Library/Application Support/SystemStatsWidget/state2`).
+  launches (in `~/Library/Application Support/SaBiSysWidget/state3`).
 - **Right-click** the panel for:
   - *Keep Awake* — stops your Mac sleeping (see below). An amber **AWAKE** badge
     appears next to the header, and a dot in the minimised bar.
@@ -119,7 +119,7 @@ layer — no external display, keyboard or power adapter required, which is exac
 ### Enabling the closed-lid part
 
 `./install.sh` offers it, or run `./install.sh --closed-lid`. It writes one narrow
-rule to `/etc/sudoers.d/systemstatswidget`:
+rule to `/etc/sudoers.d/sabisyswidget`:
 
 ```
 you ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1
@@ -131,7 +131,7 @@ into general root access; the worst a same-user attacker gets is "the Mac won't
 sleep". Skip it and Keep Awake still works, lid-open only; the menu then shows a
 *Set Up Closed-Lid Mode…* item that copies the command for you.
 
-Undo any time: `sudo rm /etc/sudoers.d/systemstatswidget` (or `./uninstall.sh`).
+Undo any time: `sudo rm /etc/sudoers.d/sabisyswidget` (or `./uninstall.sh`).
 
 ### The guardrails
 
@@ -159,8 +159,8 @@ pmset -g assertions | head -20    # who is holding what
 
 ## Idle app watcher
 
-Every 10 minutes the widget looks for apps you've forgotten about: **over 500 MB
-resident and idle for 20+ minutes**. When it finds some you get a brief notice
+Every 5 minutes the widget looks for apps you've forgotten about: **over 500 MB
+resident and idle for 5+ minutes**. When it finds some you get a brief notice
 next to the widget, an amber line at the bottom of the panel
 (`3 idle apps · up to 4.1G`), and a **Reclaim** submenu in the right-click menu
 listing each one with its memory and how long it's been idle.
@@ -168,7 +168,7 @@ listing each one with its memory and how long it's been idle.
 Don't want to wait for the timer? Right-click → **Check Idle Apps Now**. It takes
 a fresh sample and reports immediately, ignoring the 6-hour announcement cooldown,
 and tells you when there's nothing to report — including "only watching 4m so far
-of the 20 min needed" if it hasn't been running long enough to know yet.
+of the 5 min needed" if it hasn't been running long enough to know yet.
 
 **Nothing is ever quit automatically.** Clicking an entry asks that app to quit
 the same way Cmd-Q does, so anything with unsaved work prompts you first. *Quit
@@ -193,7 +193,7 @@ A few deliberate choices, since this is the part that could do damage:
 - **"Busy" is 4% CPU across an app's whole helper family**, not 1% — an idle
   Chrome with fifteen renderers still adds up to a couple of percent.
 - Each app is announced **at most once every 6 hours**, so something hovering on
-  the threshold can't nag you every 10 minutes.
+  the threshold can't nag you every 5 minutes.
 
 Two honest caveats. The memory figure sums resident size per process, which
 double-counts shared pages — hence "up to 4.1G" rather than a promise. And
@@ -207,6 +207,35 @@ sitting on 2 GB since this morning, not "freeing" RAM.
 
 Tune it in `Config`: `reclaimScanInterval`, `reclaimMemoryFloor`, `reclaimIdleAfter`,
 `reclaimBusyCPU`, `reclaimRenotifyAfter`.
+
+## Memory log
+
+Whenever the widget is running it appends a row every 30 seconds to:
+
+```
+~/Library/Logs/SaBiSysWidget/memory-log.tsv
+```
+
+No Terminal, no separate process — if the widget is up, the log is being written.
+Columns are `time, cpu%, mem%, used, swap, pressure, strays, top5, note`, and the
+`note` column is filled on notable events: a runaway app crossing the ceiling, the
+pressure watchdog firing, stray browsers killed, the widget starting or quitting.
+
+Right-click → **Memory Log** to toggle *Recording* or *Show in Finder*. It rotates
+at 5 MB, keeping one previous generation as `memory-log.previous.tsv`.
+
+That's what makes a spike diagnosable after the fact — open it in Numbers, or:
+
+```bash
+# every row where memory was over 85%
+awk -F'\t' '$3 > 85' ~/Library/Logs/SaBiSysWidget/memory-log.tsv
+
+# just the notable events
+awk -F'\t' '$9 != "" && $9 != "note"' ~/Library/Logs/SaBiSysWidget/memory-log.tsv
+```
+
+`memory-report.sh` is still there for a deeper one-off look (it breaks VS Code into
+extension host / tsserver / renderers, which the widget's log doesn't).
 
 ## What the numbers mean
 
@@ -273,11 +302,11 @@ restarts it) or `./build.sh` if you're running it by hand.
 
 ```bash
 # is it running?
-pgrep -x SystemStatsWidget
+pgrep -x SaBiSysWidget
 
 # what did it say?
-cat ~/Library/Logs/local.systemstatswidget.log
+cat ~/Library/Logs/local.sabisyswidget.log
 
 # restart it
-launchctl kickstart -k "gui/$(id -u)/local.systemstatswidget"
+launchctl kickstart -k "gui/$(id -u)/local.sabisyswidget"
 ```

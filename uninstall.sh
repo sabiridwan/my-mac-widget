@@ -1,17 +1,17 @@
 #!/bin/bash
 #
-# Remove the System Stats Widget: stop it, unload the LaunchAgent, delete the app.
+# Remove the SaBiSysWidget: stop it, unload the LaunchAgent, delete the app.
 #
 set -uo pipefail
 
-LABEL="local.systemstatswidget"
-BIN="SystemStatsWidget"
+LABEL="local.sabisyswidget"
+BIN="SaBiSysWidget"
 APP="$HOME/Applications/$BIN.app"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
-SUPPORT="$HOME/Library/Application Support/SystemStatsWidget"
+SUPPORT="$HOME/Library/Application Support/SaBiSysWidget"
 UID_NUM="$(id -u)"
 
-SUDOERS="/etc/sudoers.d/systemstatswidget"
+SUDOERS="/etc/sudoers.d/sabisyswidget"
 
 echo "Stopping ..."
 launchctl bootout "gui/$UID_NUM/$LABEL" 2>/dev/null || launchctl unload "$PLIST" 2>/dev/null || true
@@ -24,7 +24,7 @@ if /usr/bin/pmset -g 2>/dev/null | awk '$1=="SleepDisabled" && $2=="1"{f=1} END{
   sudo /usr/bin/pmset -a disablesleep 0 \
     || echo "  WARNING: your Mac still cannot sleep. Run: sudo pmset -a disablesleep 0"
 fi
-rm -f "$HOME/Library/Application Support/SystemStatsWidget/kernel-sleep-flag"
+rm -f "$HOME/Library/Application Support/SaBiSysWidget/kernel-sleep-flag"
 
 if [[ -f "$SUDOERS" ]]; then
   echo "Removing the closed-lid sudo rule (may ask for your password) ..."
@@ -36,5 +36,6 @@ rm -f "$PLIST"
 rm -rf "$APP"
 rm -rf "$SUPPORT"
 rm -f "$HOME/Library/Logs/$LABEL.log"
+rm -rf "$HOME/Library/Logs/SaBiSysWidget"       # the memory log
 
 echo "Done. (The source folder is untouched — delete it yourself if you want.)"

@@ -1,17 +1,17 @@
 #!/bin/bash
 #
-# Build the SystemStatsWidget.
+# Build the SaBiSysWidget.
 #
-#   ./build.sh          -> compiles ./SystemStatsWidget (run it from Terminal)
-#   ./build.sh --app    -> also packages ./SystemStatsWidget.app (double-clickable)
+#   ./build.sh          -> compiles ./SaBiSysWidget (run it from Terminal)
+#   ./build.sh --app    -> also packages ./SaBiSysWidget.app (double-clickable)
 #
 set -euo pipefail
 
 cd "$(dirname "$0")"
 
-SRC="SystemStatsWidget.swift"
-BIN="SystemStatsWidget"
-APP="SystemStatsWidget.app"
+SRC="SaBiSysWidget.swift"
+BIN="SaBiSysWidget"
+APP="SaBiSysWidget.app"
 
 if ! command -v swiftc >/dev/null 2>&1; then
   echo "swiftc not found. Install the Xcode Command Line Tools first:"
@@ -35,13 +35,13 @@ if [[ "${1:-}" == "--app" ]]; then
 <plist version="1.0">
 <dict>
 	<key>CFBundleName</key>
-	<string>System Stats Widget</string>
+	<string>SaBiSysWidget</string>
 	<key>CFBundleDisplayName</key>
-	<string>System Stats Widget</string>
+	<string>SaBiSysWidget</string>
 	<key>CFBundleExecutable</key>
-	<string>SystemStatsWidget</string>
+	<string>SaBiSysWidget</string>
 	<key>CFBundleIdentifier</key>
-	<string>local.systemstatswidget</string>
+	<string>local.sabisyswidget</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>

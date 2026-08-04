@@ -1,14 +1,14 @@
 #!/bin/bash
 #
-# Install the System Stats Widget so it keeps running after you close Terminal
+# Install the SaBiSysWidget so it keeps running after you close Terminal
 # and comes back automatically when you log in.
 #
 #   ./install.sh
 #
 # What it does:
 #   1. compiles the widget
-#   2. packages it as ~/Applications/SystemStatsWidget.app  (no Dock icon)
-#   3. installs a LaunchAgent at ~/Library/LaunchAgents/local.systemstatswidget.plist
+#   2. packages it as ~/Applications/SaBiSysWidget.app  (no Dock icon)
+#   3. installs a LaunchAgent at ~/Library/LaunchAgents/local.sabisyswidget.plist
 #   4. starts it
 #
 # Undo with ./uninstall.sh
@@ -37,9 +37,9 @@ while [[ $# -gt 0 ]]; do
   shift
 done
 
-LABEL="local.systemstatswidget"
-SUDOERS="/etc/sudoers.d/systemstatswidget"
-BIN="SystemStatsWidget"
+LABEL="local.sabisyswidget"
+SUDOERS="/etc/sudoers.d/sabisyswidget"
+BIN="SaBiSysWidget"
 APP="$HOME/Applications/$BIN.app"
 EXEC="$APP/Contents/MacOS/$BIN"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
@@ -58,6 +58,40 @@ fi
 echo "1/4  Stopping any running copy ..."
 launchctl bootout "gui/$UID_NUM/$LABEL" 2>/dev/null || true
 pkill -x "$BIN" 2>/dev/null || true
+
+# This widget used to be called SystemStatsWidget. Retire the old install so two
+# copies don't end up on screen at once.
+LEGACY_LABEL="local.systemstatswidget"
+LEGACY_BIN="SystemStatsWidget"
+if launchctl print "gui/$UID_NUM/$LEGACY_LABEL" >/dev/null 2>&1 \
+   || [ -e "$HOME/Applications/$LEGACY_BIN.app" ] \
+   || [ -e "$HOME/Library/LaunchAgents/$LEGACY_LABEL.plist" ] \
+   || [ -d "$HOME/Library/Application Support/$LEGACY_BIN" ]; then
+  echo "     retiring the old $LEGACY_BIN install"
+  launchctl bootout "gui/$UID_NUM/$LEGACY_LABEL" 2>/dev/null || true
+  pkill -x "$LEGACY_BIN" 2>/dev/null || true
+  rm -f "$HOME/Library/LaunchAgents/$LEGACY_LABEL.plist"
+  rm -rf "$HOME/Applications/$LEGACY_BIN.app"
+  # Carry the old window position/size across so it reappears where you left it.
+  OLD_SUPPORT="$HOME/Library/Application Support/$LEGACY_BIN"
+  NEW_SUPPORT="$HOME/Library/Application Support/$BIN"
+  if [ -d "$OLD_SUPPORT" ]; then
+    if [ ! -d "$NEW_SUPPORT" ]; then
+      mkdir -p "$NEW_SUPPORT"
+      # Only drop the old copy if the migration actually succeeded.
+      if cp "$OLD_SUPPORT"/* "$NEW_SUPPORT"/ 2>/dev/null; then
+        rm -rf "$OLD_SUPPORT"
+      fi
+    else
+      rm -rf "$OLD_SUPPORT"
+    fi
+  fi
+  # The old sudoers rule grants the same two pmset commands, so just rename it.
+  if [ -f "/etc/sudoers.d/systemstatswidget" ] && [ ! -f "$SUDOERS" ]; then
+    echo "     moving the closed-lid sudo rule to its new name (needs your password)"
+    sudo mv "/etc/sudoers.d/systemstatswidget" "$SUDOERS" 2>/dev/null || true
+  fi
+fi
 sleep 1
 
 echo "2/4  Compiling ..."
@@ -74,9 +108,9 @@ cat > "$APP/Contents/Info.plist" <<PLIST_EOF
 <plist version="1.0">
 <dict>
 	<key>CFBundleName</key>
-	<string>System Stats Widget</string>
+	<string>SaBiSysWidget</string>
 	<key>CFBundleDisplayName</key>
-	<string>System Stats Widget</string>
+	<string>SaBiSysWidget</string>
 	<key>CFBundleExecutable</key>
 	<string>$BIN</string>
 	<key>CFBundleIdentifier</key>

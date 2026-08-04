@@ -11,9 +11,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 
-# SSH, so it authenticates with the ~/.ssh key rather than whatever account
-# the git credential helper happens to hold a token for.
-REMOTE="git@github.com:sabiridwan/my-mac-widget.git"
+REMOTE="https://github.com/sabiridwan/my-mac-widget.git"
 MESSAGE="${1:-}"
 
 command -v git >/dev/null 2>&1 || {
@@ -26,9 +24,9 @@ if [[ ! -d .git ]]; then
   git init -q -b main 2>/dev/null || { git init -q; git symbolic-ref HEAD refs/heads/main; }
 fi
 
-# Only set origin if it is missing — never overwrite a remote you have
-# deliberately pointed somewhere else.
-if ! git remote get-url origin >/dev/null 2>&1; then
+if git remote get-url origin >/dev/null 2>&1; then
+  git remote set-url origin "$REMOTE"
+else
   git remote add origin "$REMOTE"
 fi
 
@@ -39,12 +37,9 @@ if git diff --cached --quiet; then
 else
   if [[ -n "$MESSAGE" ]]; then
     git commit -q -m "$MESSAGE"
-  elif git rev-parse --verify HEAD >/dev/null 2>&1; then
-    # Already imported once — the long message below only fits the first commit.
-    git commit -q -m "Update System Stats Widget"
   else
     git commit -q -F - <<'COMMIT_MSG'
-Add System Stats Widget for macOS
+Add SaBiSysWidget for macOS
 
 A single-file AppKit widget showing live CPU and RAM usage, a rolling CPU
 history graph, and the processes using the most resources.
@@ -72,7 +67,7 @@ COMMIT_MSG
   echo "Committed."
 fi
 
-echo "Pushing to $(git remote get-url origin) ..."
+echo "Pushing to $REMOTE ..."
 git push -u origin main
 
 echo
